@@ -3,7 +3,10 @@
 The Cloudflare worker behind now playing, Recently Played and track artwork. One file for every
 station; everything station-specific comes from that station's Rivet Studio (Site Settings).
 
-Artwork: the station's own Last.fm key first, then Apple's public search. Found covers are kept in R2.
+Artwork: the station's own covers, added in Studio (Music, Artwork). A station whose Last.fm key
+belongs to a Pro account also has missing ones fetched from Last.fm. Everything is kept in R2, under
+the title as the stream sends it or under the plain name (first artist, no mix name), so one cover
+serves every version of a song. `src/worker.js` and Studio's `lib/artwork.ts` share that rule.
 
 | Station | Environment | Worker | Cloudflare account |
 |---|---|---|---|
