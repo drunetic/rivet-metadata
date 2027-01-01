@@ -1,0 +1,24 @@
+# One worker file, one environment per station. Bindings copied from the dashboard on 1 January 2027.
+# Deploy with: npx wrangler deploy --env peak  (or --env northants1)
+main = "src/worker.js"
+compatibility_date = "2026-06-05"
+# STUDIO_PLAY_LOG_URL is set in the dashboard; without this a deploy would remove it.
+# ARTWORK_ADMIN_SECRET is a secret and is never written here.
+keep_vars = true
+
+[env.peak]
+name = "peak-metadata"
+workers_dev = true
+r2_buckets = [{ binding = "ARTWORK_BUCKET", bucket_name = "peak-radio-media" }]
+kv_namespaces = [{ binding = "SONG_HISTORY", id = "557cc0ba0d654076afc4885a3b02fda0" }]
+triggers = { crons = ["*/2 * * * *"] }
+observability = { enabled = true }
+
+[env.northants1]
+name = "northants1-metadata"
+compatibility_date = "2026-07-19"
+workers_dev = true
+r2_buckets = [{ binding = "ARTWORK_BUCKET", bucket_name = "northants1-media" }]
+kv_namespaces = [{ binding = "SONG_HISTORY", id = "c817ffd56d8c48d2805b13ba225be3f1" }]
+triggers = { crons = ["*/2 * * * *"] }
+observability = { enabled = true }

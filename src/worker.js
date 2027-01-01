@@ -374,7 +374,7 @@ async function getLastfmArtwork(artist, track, cfg) {
   } catch { return null; }
 }
 
-async function fetchArtworkUrl(query, cfg) {
+async function fetchLastfmArtworkUrl(query, cfg) {
   const parsed = parseArtistTrack(query);
   if (!parsed) return null;
 
@@ -409,6 +409,63 @@ async function fetchArtworkUrl(query, cfg) {
     }
   } catch { /* fall through */ }
 
+  return null;
+}
+
+// A stream may carry every credited artist and a mix name ("Moloko, Boris Dlugosch - Sing It Back -
+// Boris Musical Mix - Edit"), which neither catalogue matches. These give the plain song.
+const firstArtistOf = artist => artist.split(/,| & | and | feat\.? | ft\.? /i)[0].trim();
+const plainTrack = track => track.split(' - ')[0].replace(/\(.*?\)|\[.*?\]/g, '').trim() || track;
+const comparable = text => plainTrack(String(text || '')).toLowerCase().replace(/[^a-z0-9]+/g, '');
+
+/**
+ * Apple's public search, which needs no key. Both the song and the artist have to agree, because a
+ * wrong cover on air is worse than none.
+ */
+async function getAppleArtwork(artist, track) {
+  try {
+    const term = `${firstArtistOf(artist)} ${plainTrack(track)}`;
+    const res = await fetch(`https://itunes.apple.com/search?media=music&entity=song&country=gb&limit=5&term=${encodeURIComponent(term)}`);
+    if (!res.ok) {
+      console.error(`Apple artwork search returned ${res.status}`);
+      return null;
+    }
+    const data = await res.json();
+    const wanted = comparable(firstArtistOf(artist));
+    const match = (data?.results || []).find(r =>
+      comparable(r.trackName) === comparable(track) &&
+      String(r.artistName || '').toLowerCase().replace(/[^a-z0-9]+/g, '').includes(wanted)
+    );
+    return match?.artworkUrl100 ? match.artworkUrl100.replace('100x100bb', '600x600bb') : null;
+  } catch { return null; }
+}
+
+// Every visitor's player asks again every 30 seconds, so a song nobody has a cover for is not
+// searched for again straight away. Held in memory only: forgetting it costs one more search.
+const MISS_TTL_MS = 10 * 60 * 1000;
+const misses = new Map();
+
+/** Last.fm as the stream writes it, then the plain song, then Apple. */
+async function fetchArtworkUrl(query, cfg) {
+  const parsed = parseArtistTrack(query);
+  if (!parsed) return null;
+  if ((misses.get(query) || 0) > Date.now()) return null;
+
+  let art = await fetchLastfmArtworkUrl(query, cfg);
+  if (art) return art;
+
+  const artist = firstArtistOf(parsed.artist);
+  const track = plainTrack(parsed.track);
+  if (artist !== parsed.artist || track !== parsed.track) {
+    art = await getLastfmArtwork(artist, track, cfg);
+    if (art) return art;
+  }
+
+  art = await getAppleArtwork(parsed.artist, parsed.track);
+  if (art) return art;
+
+  if (misses.size >= 500) misses.clear();
+  misses.set(query, Date.now() + MISS_TTL_MS);
   return null;
 }
 
@@ -756,6 +813,7 @@ export default {
       if (!isAuthorised(request, env)) {
         return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401, headers: CORS });
       }
+      const cfg = await getConfig(env);
       const history = await getHistory(env);
       const results = [];
       for (const entry of history) {
