@@ -413,31 +413,24 @@ async function fetchLastfmArtworkUrl(query, cfg) {
 }
 
 // A stream may carry every credited artist and a mix name ("Moloko, Boris Dlugosch - Sing It Back -
-// Boris Musical Mix - Edit"), which neither catalogue matches. These give the plain song.
+// Boris Musical Mix - Edit"). These give the plain song. Studio has the same functions in
+// lib/artwork.ts: a cover it saves under the plain name has to be found here.
 const firstArtistOf = artist => artist.split(/,| & | and | feat\.? | ft\.? /i)[0].trim();
 const plainTrack = track => track.split(' - ')[0].replace(/\(.*?\)|\[.*?\]/g, '').trim() || track;
-const comparable = text => plainTrack(String(text || '')).toLowerCase().replace(/[^a-z0-9]+/g, '');
 
-/**
- * Apple's public search, which needs no key. Both the song and the artist have to agree, because a
- * wrong cover on air is worse than none.
- */
-async function getAppleArtwork(artist, track) {
-  try {
-    const term = `${firstArtistOf(artist)} ${plainTrack(track)}`;
-    const res = await fetch(`https://itunes.apple.com/search?media=music&entity=song&country=gb&limit=5&term=${encodeURIComponent(term)}`);
-    if (!res.ok) {
-      console.error(`Apple artwork search returned ${res.status}`);
-      return null;
-    }
-    const data = await res.json();
-    const wanted = comparable(firstArtistOf(artist));
-    const match = (data?.results || []).find(r =>
-      comparable(r.trackName) === comparable(track) &&
-      String(r.artistName || '').toLowerCase().replace(/[^a-z0-9]+/g, '').includes(wanted)
-    );
-    return match?.artworkUrl100 ? match.artworkUrl100.replace('100x100bb', '600x600bb') : null;
-  } catch { return null; }
+function plainName(query) {
+  const parsed = parseArtistTrack(query);
+  return parsed ? `${firstArtistOf(parsed.artist)} - ${plainTrack(parsed.track)}` : query;
+}
+
+// Where a song's cover may be: under the title exactly as given, or under the plain name.
+const artworkKeys = query => [...new Set([artworkKey(query), artworkKey(plainName(query))])];
+
+async function storedArtworkKey(query, env) {
+  for (const key of artworkKeys(query)) {
+    if (await env.ARTWORK_BUCKET.head(key)) return key;
+  }
+  return null;
 }
 
 // Every visitor's player asks again every 30 seconds, so a song nobody has a cover for is not
@@ -445,7 +438,7 @@ async function getAppleArtwork(artist, track) {
 const MISS_TTL_MS = 10 * 60 * 1000;
 const misses = new Map();
 
-/** Last.fm as the stream writes it, then the plain song, then Apple. */
+/** Last.fm as the stream writes it, then the plain song. Needs a key from a Last.fm Pro account. */
 async function fetchArtworkUrl(query, cfg) {
   const parsed = parseArtistTrack(query);
   if (!parsed) return null;
@@ -460,9 +453,6 @@ async function fetchArtworkUrl(query, cfg) {
     art = await getLastfmArtwork(artist, track, cfg);
     if (art) return art;
   }
-
-  art = await getAppleArtwork(parsed.artist, parsed.track);
-  if (art) return art;
 
   if (misses.size >= 500) misses.clear();
   misses.set(query, Date.now() + MISS_TTL_MS);
@@ -483,9 +473,9 @@ async function getOrFetchArtwork(query, env, origin, cfg) {
 
   if (env.ARTWORK_BUCKET) {
     try {
-      const cached = await env.ARTWORK_BUCKET.get(key);
-      if (cached) {
-        const url = mediaUrl(config, key);
+      const stored = await storedArtworkKey(query, env);
+      if (stored) {
+        const url = mediaUrl(config, stored);
         if (url) return url;
         // Cached but no CDN configured: fall through to the proxy below rather
         // than returning a URL that points nowhere.
@@ -645,12 +635,10 @@ export default {
 
       const results = [];
       for (const title of unique) {
-        const key = artworkKey(title);
-        let hasArtwork = false;
-        try {
-          const obj = await env.ARTWORK_BUCKET.head(key);
-          hasArtwork = !!obj;
-        } catch { hasArtwork = false; }
+        let stored = null;
+        try { stored = await storedArtworkKey(title, env); } catch { /* shown as missing */ }
+        const key = stored || artworkKey(title);
+        const hasArtwork = !!stored;
         results.push({
           title, key, hasArtwork,
           url: hasArtwork ? mediaUrl(cfg, key) : null,
@@ -693,10 +681,11 @@ export default {
         return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401, headers: CORS });
       }
       const q = url.searchParams.get('q') || '';
-      const key = artworkKey(q);
+      // Both, or the shared cover would still show after "Remove".
+      const keys = artworkKeys(q);
       try {
-        await env.ARTWORK_BUCKET.delete(key);
-        return new Response(JSON.stringify({ deleted: key }), { headers: CORS });
+        await env.ARTWORK_BUCKET.delete(keys);
+        return new Response(JSON.stringify({ deleted: keys }), { headers: CORS });
       } catch(e) {
         return new Response(JSON.stringify({ error: e.message }), { headers: CORS });
       }
@@ -821,8 +810,7 @@ export default {
         const key = artworkKey(title);
         let status = 'already cached';
         try {
-          const existing = await env.ARTWORK_BUCKET.get(key);
-          if (!existing) {
+          if (!(await storedArtworkKey(title, env))) {
             const artUrl = await fetchArtworkUrl(title, cfg);
             if (artUrl) {
               const imageRes = await fetch(artUrl);
