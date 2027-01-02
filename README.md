@@ -30,4 +30,10 @@ has none stored.
 On the dashboard per worker: `STUDIO_PLAY_LOG_URL` (variable) and `ARTWORK_ADMIN_SECRET` (secret,
 the same value as `ARTWORK_WORKER_SECRET` in that station's Studio). Never commit the secret.
 
-`npm test` runs the checks. `npx wrangler deploy --env peak` (or `--env northants1`) deploys by hand.
+`npm test` runs the checks.
+
+A merge to `main` deploys both workers. Each is connected to this repository in its own Cloudflare account (the
+worker, Settings, Builds), with a deploy command that names its station: `npx wrangler deploy --env northants1`.
+Without `--env` the wrong thing is deployed. Northants 1 was connected on 2 January 2027; until then it was deployed
+by hand. Preview builds are off there, because a preview would use the live station's storage. By hand, signed in to
+that account: the same command.
