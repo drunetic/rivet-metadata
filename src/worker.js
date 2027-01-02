@@ -43,15 +43,38 @@
 //                         name. A lowercase `song_history` binding makes
 //                         env.SONG_HISTORY undefined and every write fails with
 //                         "Cannot read properties of undefined (reading 'put')".
-//   ARTWORK_BUCKET        R2 bucket binding for artwork caching. Optional.
+//   ARTWORK_BUCKET        R2 bucket binding for artwork caching, and for the
+//                         history copy the cron works from. Optional, but
+//                         without it a song that starts just before a run ends
+//                         can be listed twice or lost (see SHARED_HISTORY_KEY).
 //
 // A cron trigger is also required, or history never populates and config is
-// never refreshed. Roughly every two minutes matches what the site expects.
+// never refreshed. Keep it at every two minutes ("*/2 * * * *"): each run then
+// watches the stream until the next one starts (see LOOKS and LOOK_GAP_MS).
 // ─────────────────────────────────────────────────────────────────────────────
 
 const CONFIG_KEY = 'worker_config';
 const HISTORY_KEY = 'song_history';
 const MAX_HISTORY = 50;
+
+// The cron works from this copy in R2, and the public answers from the one in KV.
+// KV can hand back a value a minute old, and a run starts seconds after the one
+// before it may have written: reading KV there would list a song twice, or drop
+// it when the next one is written. R2 always gives the latest.
+const SHARED_HISTORY_KEY = 'worker/recently-played.json';
+
+// A cron cannot run more often than once a minute, so each run looks at the stream
+// this many times. Together they must fill the time between two runs and no more.
+const LOOKS = 8;
+const LOOK_GAP_MS = 15 * 1000;
+const LOOK_TIMEOUT_MS = 4 * 1000;
+const STUDIO_TIMEOUT_MS = 10 * 1000;
+const ARTWORK_TIMEOUT_MS = 30 * 1000;
+
+// Cloudflare's free plan allows 50 fetches a run. One Last.fm search can take 14, and the rest of
+// a run up to 18 (config, eight looks, listeners, eight songs to Studio), so two searches fit and
+// three do not. Covers already in R2 do not count, and a song past the limit is still recorded.
+const ARTWORK_SEARCHES_PER_RUN = 2;
 
 // How long a cached config is trusted before refetching. Short enough that a
 // station edit lands quickly on its own, long enough that a Studio outage does
@@ -107,6 +130,7 @@ async function fetchConfigFromStudio(env) {
     const res = await fetch(target, {
       headers: { Authorization: `Bearer ${env.ARTWORK_ADMIN_SECRET}` },
       cache: 'no-store',
+      signal: AbortSignal.timeout(STUDIO_TIMEOUT_MS),
     });
     if (!res.ok) {
       console.error(`config fetch failed: Studio returned ${res.status}`);
@@ -247,15 +271,37 @@ async function getHistory(env) {
   } catch { return []; }
 }
 
-async function addToHistory(env, title) {
-  if (!title) return false;
-  const history = await getHistory(env);
-  if (history[0]?.title === title) return false; // same track still playing — not a new play
-  const playedAt = new Date().toISOString();
-  history.unshift({ title, playedAt });
-  if (history.length > MAX_HISTORY) history.splice(MAX_HISTORY);
-  await env.SONG_HISTORY.put(HISTORY_KEY, JSON.stringify(history));
-  return { title, playedAt };
+async function getSharedHistory(env) {
+  try {
+    const stored = await env.ARTWORK_BUCKET?.get(SHARED_HISTORY_KEY);
+    const shared = stored ? JSON.parse(await stored.text()) : null;
+    return Array.isArray(shared?.history) ? shared : null;
+  } catch { return null; }
+}
+
+/**
+ * The shared copy, unless `other` holds a play from after it was saved (the shared
+ * copy could not be written, or an older worker ran for a while).
+ */
+function latestHistory(shared, other) {
+  if (!shared) return other;
+  return Date.parse(other[0]?.playedAt) > shared.savedAt ? other : shared.history;
+}
+
+/** Saves both copies. `kept`: at least one was. `shown`: the public one was. */
+async function saveHistory(env, history) {
+  const saves = [env.SONG_HISTORY.put(HISTORY_KEY, JSON.stringify(history))];
+  if (env.ARTWORK_BUCKET) {
+    saves.push(env.ARTWORK_BUCKET.put(SHARED_HISTORY_KEY, JSON.stringify({ savedAt: Date.now(), history })));
+  }
+  const results = await Promise.allSettled(saves);
+  for (const r of results) {
+    if (r.status === 'rejected') console.error('history write failed:', r.reason?.message);
+  }
+  return {
+    kept: results.some(r => r.status === 'fulfilled'),
+    shown: results[0].status === 'fulfilled',
+  };
 }
 
 // ─── Pushing to Studio ───────────────────────────────────────────────────────
@@ -278,6 +324,7 @@ async function logListenersToStudio(env, listeners) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.ARTWORK_ADMIN_SECRET}` },
       body: JSON.stringify({ listeners, sampledAt: new Date().toISOString() }),
+      signal: AbortSignal.timeout(STUDIO_TIMEOUT_MS),
     });
     if (!res.ok) console.error(`logListenersToStudio failed: Studio returned ${res.status}`);
   } catch (e) {
@@ -295,6 +342,7 @@ async function logToStudio(env, title, playedAt, artworkUrl) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.ARTWORK_ADMIN_SECRET}` },
       body: JSON.stringify({ title, playedAt, artworkUrl: artworkUrl || null }),
+      signal: AbortSignal.timeout(STUDIO_TIMEOUT_MS),
     });
     if (!res.ok) {
       console.error(`logToStudio failed: Studio returned ${res.status} for "${title}"`);
@@ -470,9 +518,10 @@ async function fetchArtworkUrl(query, cfg) {
 /**
  * Return a URL for this track's artwork, caching it in R2 when a bucket is
  * bound. `origin` is this worker's own public origin, used only for the
- * proxy fallback; pass null and the fallback is simply skipped.
+ * proxy fallback; pass null and the fallback is simply skipped. `searches` is
+ * the cron's allowance ({ left }); without one there is no limit.
  */
-async function getOrFetchArtwork(query, env, origin, cfg) {
+async function getOrFetchArtwork(query, env, origin, cfg, searches) {
   const key = artworkKey(query);
   // Callers that already hold a config pass it in; the /artwork endpoint does
   // not, so resolve one here. Never falls back to defaults: an unconfigured
@@ -491,6 +540,7 @@ async function getOrFetchArtwork(query, env, origin, cfg) {
     } catch { /* fall through */ }
   }
 
+  if (searches && searches.left-- <= 0) return null;
   const artUrl = await fetchArtworkUrl(query, config);
   if (!artUrl) return null;
 
@@ -530,12 +580,91 @@ function notConfigured(extra) {
   }), { status: 503, headers: CORS });
 }
 
-export default {
-  async scheduled(event, env, ctx) {
+// ─── Watching the stream (cron) ──────────────────────────────────────────────
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+/** One look at the stream's status. Throws when it fails or is too slow. */
+async function readStatus(icecastUrl, cfg) {
+  const res = await fetch(icecastUrl, {
+    headers: { 'User-Agent': userAgent(cfg) },
+    signal: AbortSignal.timeout(LOOK_TIMEOUT_MS),
+  });
+  if (!res.ok) throw new Error(`stream status returned ${res.status}`);
+  return res.json();
+}
+
+/** Artwork, then Studio. Studio takes a play without artwork, so a slow search never holds one back for long. */
+async function pushPlay(env, cfg, play, searches) {
+  const artworkUrl = await Promise.race([
+    getOrFetchArtwork(play.title, env, null, cfg, searches).catch(() => null),
+    sleep(ARTWORK_TIMEOUT_MS).then(() => null),
+  ]);
+  await logToStudio(env, play.title, play.playedAt, artworkUrl);
+}
+
+async function watchStream(env, cfg, icecastUrl, startedAt) {
+  const searches = { left: ARTWORK_SEARCHES_PER_RUN };
+  const pushes = [];
+  let history = latestHistory(await getSharedHistory(env), await getHistory(env));
+  let lastTitle = null;
+  let sampled = false;
+
+  for (let i = 0; i < LOOKS; i++) {
+    // Timed from when the run was due, not when it began: a run that starts late drops the looks
+    // it missed instead of running into the next one.
+    const wait = startedAt + i * LOOK_GAP_MS - Date.now();
+    if (wait <= -LOOK_GAP_MS && i < LOOKS - 1) continue;
+    if (wait > 0) await sleep(wait);
+
     try {
-      // Refresh config every tick. This is the self-healing path: a station that
+      const data = await readStatus(icecastUrl, cfg);
+      const source = findLiveSource(data);
+
+      // Once a run: Studio's averages and tune-outs expect a sample about every two minutes.
+      // Icecast reports it per source; fall back to the icestats-level count.
+      if (!sampled) {
+        sampled = true;
+        const listeners = Number(source?.listeners ?? data?.icestats?.listeners ?? 0) || 0;
+        pushes.push(logListenersToStudio(env, listeners));
+      }
+
+      const sent = source?.title?.trim() || null;
+      if (!sent || sent === lastTitle) continue;
+      const title = fixEncoding(sent);
+
+      if (!isStationName(title, cfg) && history[0]?.title !== title) {
+        const playedAt = new Date().toISOString();
+        // Asked again in case the history was cleared or corrected since this run began.
+        const before = latestHistory(await getSharedHistory(env), history);
+        if (before[0]?.title !== title) {
+          const play = { title, playedAt };
+          const next = [play, ...before].slice(0, MAX_HISTORY);
+          // Not kept anywhere: leave it for the next look, or Studio would be sent it every run.
+          if (!(await saveHistory(env, next)).kept) continue;
+          history = next;
+          pushes.push(pushPlay(env, cfg, play, searches));
+        } else {
+          history = before;
+        }
+      }
+      lastTitle = sent;
+    } catch (e) {
+      console.error('look at the stream failed:', e.message);
+    }
+  }
+  await Promise.all(pushes);
+}
+
+export default {
+  // Everything here is awaited. ctx.waitUntil is cut off 30 seconds after a handler returns, so it
+  // must not carry the watch.
+  async scheduled(event, env) {
+    try {
+      // Refresh config every run. This is the self-healing path: a station that
       // fixes its Icecast URL in Studio is corrected here without anyone touching
       // the worker.
+      const startedAt = Math.min(Number(event?.scheduledTime) || Infinity, Date.now());
       const cfg = await getConfig(env);
       const icecastUrl = icecastUrlOf(cfg);
       // Unconfigured: do nothing at all rather than poll someone else's stream.
@@ -543,28 +672,10 @@ export default {
         console.error('cron skipped — no icecastStatusUrl from Studio; check Site Settings');
         return;
       }
-      const res = await fetch(icecastUrl, { headers: { 'User-Agent': userAgent(cfg) } });
-      if (!res.ok) return;
-      const data = await res.json();
-      const source = findLiveSource(data);
-      const currentTitle = fixEncoding(source?.title?.trim() || null);
-      // Listener count — sample every tick regardless of whether the track
-      // changed. Icecast reports it per-source; fall back to the icestats-level
-      // count if the source doesn't carry one.
-      const listeners = Number(
-        source?.listeners ?? data?.icestats?.listeners ?? 0
-      ) || 0;
-      ctx.waitUntil(logListenersToStudio(env, listeners));
-      if (currentTitle && !isStationName(currentTitle, cfg)) {
-        const added = await addToHistory(env, currentTitle);
-        if (added) {
-          ctx.waitUntil((async () => {
-            const artworkUrl = await getOrFetchArtwork(added.title, env, null, cfg).catch(() => null);
-            await logToStudio(env, added.title, added.playedAt, artworkUrl);
-          })());
-        }
-      }
-    } catch { /* silent fail */ }
+      await watchStream(env, cfg, icecastUrl, startedAt);
+    } catch (e) {
+      console.error('cron failed:', e.message);
+    }
   },
 
   async fetch(request, env) {
@@ -844,11 +955,11 @@ export default {
     }
 
     if (url.pathname === '/history-fix') {
-      const history = await getHistory(env);
+      const history = latestHistory(await getSharedHistory(env), await getHistory(env));
       const fixed = history.map(e => ({ ...e, title: fixEncoding(e.title) }));
       const changed = history.filter((e, i) => e.title !== fixed[i].title);
       if (changed.length > 0) {
-        await env.SONG_HISTORY.put(HISTORY_KEY, JSON.stringify(fixed));
+        if (!(await saveHistory(env, fixed)).shown) throw new Error('history write failed');
       }
       return new Response(JSON.stringify({
         total: history.length,
@@ -869,7 +980,7 @@ export default {
         return new Response(JSON.stringify({ error: 'Method not allowed' }), { status: 405, headers: CORS });
       }
       const before = await getHistory(env);
-      await env.SONG_HISTORY.put(HISTORY_KEY, JSON.stringify([]));
+      if (!(await saveHistory(env, [])).shown) throw new Error('history write failed');
       return new Response(JSON.stringify({ cleared: before.length }), { headers: CORS });
     }
 
