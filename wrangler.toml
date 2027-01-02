@@ -2,6 +2,7 @@
 # Deploy with: npx wrangler deploy --env peak  (or --env northants1)
 main = "src/worker.js"
 compatibility_date = "2026-06-05"
+# The crons stay at two minutes: each run watches the stream until the next (LOOKS in src/worker.js).
 # STUDIO_PLAY_LOG_URL is set in the dashboard; without this a deploy would remove it.
 # ARTWORK_ADMIN_SECRET is a secret and is never written here.
 keep_vars = true
