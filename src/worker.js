@@ -226,6 +226,14 @@ function findLiveSource(data) {
   return arr.find(s => s?.title && s.title !== 'dummy' && s.title.trim() !== '') || null;
 }
 
+// Playout sends the station's own name as the stream title during jingles, links
+// and adverts. Radios should show it, but it is not a play.
+function isStationName(title, cfg) {
+  const plain = s => String(s || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  const name = plain(cfg && cfg.stationName);
+  return !!name && plain(title) === name;
+}
+
 // ─── History ─────────────────────────────────────────────────────────────────
 
 async function getHistory(env) {
@@ -547,7 +555,7 @@ export default {
         source?.listeners ?? data?.icestats?.listeners ?? 0
       ) || 0;
       ctx.waitUntil(logListenersToStudio(env, listeners));
-      if (currentTitle) {
+      if (currentTitle && !isStationName(currentTitle, cfg)) {
         const added = await addToHistory(env, currentTitle);
         if (added) {
           ctx.waitUntil((async () => {
